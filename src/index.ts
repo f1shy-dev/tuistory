@@ -1,4 +1,22 @@
-export { Session, type LaunchOptions, type TextOptions, type Key } from './session.js'
+export {
+  Session,
+  diffText,
+  replayTrace,
+  type LaunchOptions,
+  type TextOptions,
+  type Key,
+  type SnapshotScope,
+  type TerminalProfileName,
+  type MousePosition,
+  type MouseOptions,
+  type MouseModifiers,
+  type MouseButton,
+  type Rect,
+  type TextMatch,
+  type TerminalState,
+  type TraceEvent,
+  type SessionTrace,
+} from './session.js'
 
 import { Session, type LaunchOptions } from './session.js'
 

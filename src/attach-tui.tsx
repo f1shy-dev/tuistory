@@ -61,6 +61,7 @@ function Button({ label, shortcut, onPress }: {
 interface AttachViewProps {
   sessionName: string
   ws: WebSocket
+  resizeTarget: boolean
   /** Called when user wants to detach (session keeps running) */
   onDetach: () => void
   /** Called when user wants to kill the process and detach */
@@ -71,7 +72,7 @@ interface AttachViewProps {
  * Self-contained terminal view for a single session. Composable — a future
  * grid view renders N of these in a flex layout, each with its own WebSocket.
  */
-function AttachView({ sessionName, ws, onDetach, onKill }: AttachViewProps) {
+function AttachView({ sessionName, ws, resizeTarget, onDetach, onKill }: AttachViewProps) {
   const termRef = useRef<GhosttyTerminalRenderable>(null)
   const { width, height } = useTerminalDimensions()
   const [status, setStatus] = useState<string | null>(null)
@@ -84,7 +85,7 @@ function AttachView({ sessionName, ws, onDetach, onKill }: AttachViewProps) {
   // Send initial attach handshake + resize
   useEffect(() => {
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'attach', session: sessionName, cols: termCols, rows: termRows }))
+      ws.send(JSON.stringify({ type: 'attach', session: sessionName, ...(resizeTarget ? { cols: termCols, rows: termRows } : {}) }))
     }
   }, [])
 
@@ -138,7 +139,7 @@ function AttachView({ sessionName, ws, onDetach, onKill }: AttachViewProps) {
   useOnResize((newWidth, newHeight) => {
     const newCols = Math.max(20, newWidth)
     const newRows = Math.max(5, newHeight - 1)
-    if (ws.readyState === WebSocket.OPEN) {
+    if (resizeTarget && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'resize', cols: newCols, rows: newRows }))
     }
   })
@@ -215,10 +216,34 @@ function AttachView({ sessionName, ws, onDetach, onKill }: AttachViewProps) {
     }
   })
 
+  const forwardMouse = (event: OpenTUIMouseEvent, type: 'down' | 'up' | 'move' | 'drag' | 'scroll') => {
+    if (ws.readyState !== WebSocket.OPEN || event.y >= termRows) return
+    const modifier = (event.modifiers.shift ? 4 : 0) + (event.modifiers.alt ? 8 : 0) + (event.modifiers.ctrl ? 16 : 0)
+    let button = event.button ?? 0
+    let suffix = 'M'
+    if (type === 'move') button = 35
+    if (type === 'drag') button = (event.button ?? 0) + 32
+    if (type === 'up') suffix = 'm'
+    if (type === 'scroll') {
+      button = event.scroll?.direction === 'up' ? 64 : 65
+    }
+    ws.send(`\x1b[<${button + modifier};${event.x + 1};${event.y + 1}${suffix}`)
+    event.stopPropagation()
+  }
+
   return (
     <box style={{ flexDirection: 'column', flexGrow: 1 }}>
       {/* Terminal view fills available space */}
-      <box height={termRows} overflow="hidden" width={termCols}>
+      <box
+        height={termRows}
+        overflow="hidden"
+        width={termCols}
+        onMouseDown={(event) => forwardMouse(event, 'down')}
+        onMouseUp={(event) => forwardMouse(event, 'up')}
+        onMouseMove={(event) => forwardMouse(event, 'move')}
+        onMouseDrag={(event) => forwardMouse(event, 'drag')}
+        onMouseScroll={(event) => forwardMouse(event, 'scroll')}
+      >
         <ghostty-terminal
           ref={termRef}
           persistent
@@ -250,9 +275,10 @@ function AttachView({ sessionName, ws, onDetach, onKill }: AttachViewProps) {
   )
 }
 
-export async function runAttachTui({ sessionName, relayPort }: {
+export async function runAttachTui({ sessionName, relayPort, resizeTarget = false }: {
   sessionName: string
   relayPort: number
+  resizeTarget?: boolean
 }): Promise<void> {
   // Connect WebSocket to relay using native WebSocket (available in Bun)
   const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/attach`)
@@ -298,6 +324,7 @@ export async function runAttachTui({ sessionName, relayPort }: {
     <AttachView
       sessionName={sessionName}
       ws={ws}
+      resizeTarget={resizeTarget}
       onDetach={handleDetach}
       onKill={handleKill}
     />

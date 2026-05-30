@@ -475,6 +475,128 @@ Close the terminal session.
 session.close()
 ```
 
+## Local TUI driver fork extensions
+
+This internal fork retains Tuistory's existing API while adding terminal-level controls needed for agent-driven TUI development. The fork remains a generic PTY/terminal harness: tested applications own semantic UI diagnostics and backend scenario fixtures.
+
+### Visible viewport versus terminal scrollback
+
+The original snapshot/screenshot behavior returns the combined retained terminal buffer. For full-screen and split-footer testing, explicitly choose a scope:
+
+```bash
+tuistory -s app snapshot --viewport --trim       # what a human currently sees
+tuistory -s app snapshot --scrollback --trim     # primary-screen terminal history only
+tuistory -s app snapshot --all-lines --trim      # history + viewport (legacy default)
+
+tuistory -s app screenshot --viewport -o viewport.png
+tuistory -s app screenshot --all-lines -o evidence.png
+```
+
+Programmatic inspection uses the same split:
+
+```ts
+await session.text({ scope: "viewport", trimEnd: true })
+await session.text({ scope: "scrollback", trimEnd: true })
+session.getTerminalData("viewport") // suitable for renderTerminalToImage(...)
+```
+
+This distinction is necessary for testing split-footer/follow-mode TUIs: completed history should be in `scrollback`, while the live footer remains in `viewport`.
+
+### Complete mouse gestures and targeting
+
+All coordinates are zero-based in the API and converted to SGR terminal mouse coordinates internally:
+
+```bash
+tuistory -s app mouse-move 12 8
+tuistory -s app hover "Thread title"
+tuistory -s app mouse-down 10 8 --button left
+tuistory -s app mouse-up 10 8 --button left
+tuistory -s app drag 10 8 50 16 --steps 10 --duration 100
+tuistory -s app click-at 20 4 --button left --count 2
+
+tuistory -s app find "Submit" --json
+tuistory -s app find "Thread" --x 0 --y 0 --width 30 --height 20 --json
+tuistory -s app text-rect 0 0 30 20
+```
+
+Library equivalents include:
+
+```ts
+await session.mouseMove({ x: 12, y: 8 })
+await session.hover("Thread title")
+await session.mouseDown({ x: 10, y: 8 })
+await session.mouseUp({ x: 10, y: 8 })
+await session.drag({ from: { x: 10, y: 8 }, to: { x: 50, y: 16 }, steps: 10 })
+await session.dragFromText("Message text", { x: 60, y: 20 })
+session.findText("Submit")
+session.textInRect({ x: 0, y: 0, width: 30, height: 20 })
+```
+
+`findText()` returns text coordinates, viewport membership, screen coordinates for interaction, and line styling evidence. Text-targeted clicks search the visible viewport by default rather than accidentally clicking historical scrollback.
+
+### Paste, focus, raw bytes, and lifecycle
+
+```bash
+tuistory -s app paste $'multi\nline'                   # bracketed paste
+tuistory -s app paste "plain" --plain
+tuistory -s app clipboard set-text "prompt" --paste
+tuistory -s app clipboard get-text
+tuistory -s app focus out
+tuistory -s app focus in
+tuistory -s app write-raw --base64 G1tJ                # advanced/debug escape hatch
+tuistory -s app signal SIGINT
+tuistory -s app terminate --signal SIGTERM
+tuistory -s app wait-exit --timeout 2000
+```
+
+The library provides `paste()`, `setClipboardText()`, `pasteFromClipboard()`, `focusIn()`, `focusOut()`, `writeRaw()`, and `sendSignal()`.
+
+### Terminal state and profiles
+
+```bash
+tuistory -s app --terminal-profile ghostty -- ./app
+tuistory -s app terminal-state --json
+tuistory -s app wait-state activeScreen alternate --timeout 2000
+tuistory -s app wait-state scrollbackLines '>=1' --timeout 2000
+```
+
+Available profiles are:
+
+```text
+xterm-truecolor  ghostty  kitty  wezterm  iterm2  tmux  legacy-ansi
+```
+
+Profiles configure child terminal environment and provide deterministic responses for supported probes such as DEC synchronized output (`?2026$p`); Ghostty additionally answers configured foreground/background queries and Kitty keyboard probing. `terminal-state` reports cell-grid/cursor/history metadata plus observed terminal protocol transitions where the child emitted them: primary/alternate-screen transitions, mouse tracking, bracketed paste, focus reporting, synchronized output, title, OSC 52 writes, hyperlinks, and notifications. Unknown or unobserved state is not intended to be treated as proof of support.
+
+### Evidence capture, scoped waits, and replay
+
+```bash
+tuistory -s app trace-start
+tuistory -s app type "reproduce bug"
+tuistory -s app resize 80 24
+tuistory -s app trace-stop
+tuistory -s app trace-export -o trace.json
+tuistory trace-replay trace.json > reconstructed-terminal.json
+
+tuistory -s app wait "Ready" --viewport --timeout 5000
+tuistory -s app wait "Old output" --scrollback --timeout 5000
+tuistory -s app wait "Spinner" --viewport --disappear --timeout 5000
+tuistory -s app assert-absent "Fatal" --viewport
+tuistory -s app wait-stable --viewport --stable-ms 200 --timeout 5000
+tuistory diff before.txt after.txt
+```
+
+Traces store ordered PTY output, synthesized input, mouse gestures, focus/paste, resize, protocol transitions and exit evidence. Use `trace-export --redact-input` or `--redact-output` when saved evidence could contain sensitive text.
+
+### Harness fixtures and known limits
+
+The dependency-free `fixtures/terminal-fixture.ts` exercises screen modes, history, input, mouse, paste, focus and OSC output without importing the harness renderer dependency tree. `fixtures/query-fixture.ts` verifies deterministic terminal-profile query answers.
+
+- The production application under test should expose its own semantic IDs and virtualization/anchor diagnostics; those are deliberately outside this generic harness.
+- The product's HTTP/WebSocket fixture backend is deliberately outside this generic harness.
+- PNG rendering remains a layout/style artifact; text snapshots are the correctness source for emoji or glyphs not faithfully available in bundled screenshot fonts.
+- The attach viewer now forwards terminal-area mouse events into the child PTY, but agent CLI/library interactions remain the preferred reproducible testing interface.
+
 ## Projects using tuistory
 
 - [Termcast](https://github.com/remorses/termcast): A Raycast API re-implementation for the terminal. Agents use tuistory to autonomously convert Raycast extensions into TUIs.

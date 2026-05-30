@@ -1,9 +1,10 @@
 import { spawn as zigSpawn } from 'zigpty'
 
 export interface IPty {
+  readonly pid?: number
   write(data: string): void
   resize(cols: number, rows: number): void
-  kill(): void
+  kill(signal?: string): void
   onData(callback: (data: string) => void): void
   onExit(callback: (info: { exitCode: number; signal: number }) => void): void
 }
@@ -50,14 +51,15 @@ export function spawn(command: string, args: string[], options: SpawnOptions): I
   })
 
   return {
+    pid: pty.pid,
     write(data) {
       pty.write(data)
     },
     resize(cols, rows) {
       pty.resize(cols, rows)
     },
-    kill() {
-      pty.kill()
+    kill(signal?: string) {
+      pty.kill(signal)
     },
     onData(callback) {
       dataCallback = callback

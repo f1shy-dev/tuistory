@@ -13,7 +13,7 @@ import { z } from 'zod'
 import dedent from 'string-dedent'
 import pc from 'picocolors'
 import { isAgent } from 'std-env'
-import { Session, type Key, isValidKey, VALID_KEYS } from './session.js'
+import { Session, type Key, type MouseButton, type SnapshotScope, type TerminalProfileName, isValidKey, VALID_KEYS, diffText, replayTrace } from './session.js'
 
 // Domain errors — errore tagged errors for typed error handling.
 // These replace throw/catch patterns with Error | T return types.
@@ -119,6 +119,21 @@ interface LaunchOptions {
   // `--no-wait` produces `noWait?: boolean` on the inferred type
   noWait?: boolean
   timeout: number
+  terminalProfile?: TerminalProfileName
+}
+
+const TERMINAL_PROFILE_NAMES = ['xterm-truecolor', 'ghostty', 'kitty', 'wezterm', 'iterm2', 'tmux', 'legacy-ansi'] as const
+
+function requestedScope(options: { viewport?: boolean; scrollback?: boolean; allLines?: boolean }): SnapshotScope | Error {
+  const requested = [options.viewport ? 'viewport' : null, options.scrollback ? 'scrollback' : null, options.allLines ? 'all' : null].filter(Boolean) as SnapshotScope[]
+  if (requested.length > 1) return new Error('Choose only one of --viewport, --scrollback, or --all-lines')
+  return requested[0] ?? 'all'
+}
+
+function mouseButton(value?: string): MouseButton | undefined | Error {
+  if (value === undefined) return undefined
+  if (value === 'left' || value === 'middle' || value === 'right') return value
+  return new Error(`Invalid mouse button: ${value}. Use left, middle, or right.`)
 }
 
 // Parse pattern - auto-detect regex from /pattern/flags syntax
@@ -278,6 +293,7 @@ function createCliWithActions(
     .option('--attach', z.boolean().optional().meta({ deprecated: true, description: 'Deprecated: attach is now automatic in TTY mode' }))
     .option('--background', 'Run in background without attaching (shows session info and how to interact)')
     .option('--no-wait', "Don't wait for initial data")
+    .option('--terminal-profile <name>', `Terminal capability profile (${TERMINAL_PROFILE_NAMES.join(', ')})`)
     .option('--timeout <ms>', z.number().default(5000).describe('Wait timeout in milliseconds'))
 
   const launchAction = async ({ command, options, runtime }: {
@@ -293,6 +309,12 @@ function createCliWithActions(
     }
 
     const cwd = resolveCwd(options.cwd, runtime.process.cwd)
+    if (options.terminalProfile && !TERMINAL_PROFILE_NAMES.includes(options.terminalProfile)) {
+      ctx.stderr = `Invalid terminal profile: ${options.terminalProfile}. Valid profiles: ${TERMINAL_PROFILE_NAMES.join(', ')}`
+      ctx.exitCode = 1
+      return
+    }
+
     const sessionName = options.session ?? getDefaultSessionName(launchCommand, cwd)
 
     // Evict dead sessions older than 1 day to prevent unbounded memory growth.
@@ -364,6 +386,7 @@ function createCliWithActions(
       cwd,
       env,
       label: launchCommand,
+      terminalProfile: options.terminalProfile,
     }))
     if (session instanceof Error) {
       ctx.stderr = new SessionCommandError({ operation: 'launch', session: sessionName, reason: errorReason(session), cause: session }).message
@@ -453,6 +476,9 @@ function createCliWithActions(
       **Best practice:** Run snapshot after every action (type,
       press, click) to see what happened. Terminal apps are
       stateful and may show unexpected dialogs or errors.
+
+      Scope flags distinguish the visible human viewport from terminal-native
+      history: use \`--viewport\`, \`--scrollback\`, or \`--all-lines\` (legacy default).
     `)
     .option('-s, --session <name>', 'Session name (required)')
     .option('--json', 'Output as JSON with metadata')
@@ -464,6 +490,9 @@ function createCliWithActions(
     .option('--fg <color>', 'Only text with foreground color')
     .option('--bg <color>', 'Only text with background color')
     .option('--no-cursor', 'Hide cursor in snapshot output')
+    .option('--viewport', 'Only currently visible terminal rows')
+    .option('--scrollback', 'Only native terminal history rows above the viewport')
+    .option('--all-lines', 'Scrollback plus current viewport (default)')
     .example('tuistory -s claude snapshot --trim')
     .example('tuistory -s claude snapshot --json')
     .example('tuistory -s claude snapshot --bold --trim')
@@ -483,6 +512,9 @@ function createCliWithActions(
       bg?: string
       // `--no-cursor` produces `noCursor?: boolean` on the inferred type
       noCursor?: boolean
+      viewport?: boolean
+      scrollback?: boolean
+      allLines?: boolean
     }) => {
       const sessionName = requireSession(options)
       if (!sessionName) {
@@ -491,6 +523,13 @@ function createCliWithActions(
 
       const session = getSession(sessionName)
       if (!session) {
+        return
+      }
+
+      const scope = requestedScope(options)
+      if (scope instanceof Error) {
+        ctx.stderr = scope.message
+        ctx.exitCode = 1
         return
       }
 
@@ -506,6 +545,7 @@ function createCliWithActions(
           trimEnd: options.trim,
           immediate: options.immediate,
           showCursor: !options.noCursor,
+          scope,
           only: Object.keys(only).length > 0 ? only as any : undefined,
         }),
         catch: (e) => new SessionCommandError({ operation: 'snapshot', session: sessionName, reason: errorReason(e), cause: e }),
@@ -517,7 +557,13 @@ function createCliWithActions(
       }
 
       if (options.json) {
-        const result: Record<string, unknown> = { text, session: sessionName }
+        const state = session.terminalState()
+        const result: Record<string, unknown> = {
+          text, session: sessionName, scope,
+          cols: state.cols, rows: state.rows, totalLines: state.totalLines,
+          viewportLineCount: state.viewportLines, scrollbackLineCount: state.scrollbackLines,
+          cursor: state.cursor,
+        }
         if (session.isDead) {
           result.dead = true
           if (session.exitInfo) result.exitCode = session.exitInfo.exitCode
@@ -673,6 +719,10 @@ function createCliWithActions(
       Waits for the terminal to become idle before capturing unless
       \`--immediate\` is passed.
 
+      Scope flags choose the visible human viewport (\`--viewport\`), only
+      terminal-native history (\`--scrollback\`), or the combined retained
+      buffer (\`--all-lines\`, the legacy default).
+
       By default, screenshots include a 2-cell frame. If \`--frame-color\`
       is not provided, the frame color is auto-detected from terminal edge
       cells to match the app chrome/background.
@@ -688,6 +738,9 @@ function createCliWithActions(
     .option('--padding <cells>', z.number().min(0).default(DEFAULT_SCREENSHOT_PADDING_CELLS).describe('Frame padding in terminal cells (default: 2)'))
     .option('--frame-color <color>', z.string().describe('Color of the frame/padding area (default: auto-detect from terminal edge colors)'))
     .option('--immediate', "Don't wait for idle state")
+    .option('--viewport', 'Render only currently visible terminal rows')
+    .option('--scrollback', 'Render only native terminal history rows')
+    .option('--all-lines', 'Render scrollback plus viewport (default)')
     .example('tuistory -s claude screenshot -o screenshot.png --pixel-ratio 2')
     .example('tuistory -s claude screenshot --font-size 20')
     .example('tuistory -s claude screenshot --background "#ffffff" --foreground "#24292e"')
@@ -704,12 +757,22 @@ function createCliWithActions(
       padding: number
       frameColor?: string
       immediate?: boolean
+      viewport?: boolean
+      scrollback?: boolean
+      allLines?: boolean
     }, { fs }) => {
       const sessionName = requireSession(options)
       if (!sessionName) return
 
       const session = getSession(sessionName)
       if (!session) return
+
+      const scope = requestedScope(options)
+      if (scope instanceof Error) {
+        ctx.stderr = scope.message
+        ctx.exitCode = 1
+        return
+      }
 
       // Wait for idle unless --immediate
       if (!options.immediate) {
@@ -724,7 +787,7 @@ function createCliWithActions(
         }
       }
 
-      const data = session.getTerminalData()
+      const data = session.getTerminalData(scope)
       const { renderTerminalToImage } = await import('ghostty-opentui/image')
 
       const image = await errore.tryAsync({
@@ -861,6 +924,154 @@ function createCliWithActions(
     })
 
   cli
+    .command('paste <text>', dedent`
+      Paste text into the PTY as one operation rather than per-keystroke typing.
+      Bracketed paste is enabled by default; pass \`--plain\` to send raw text.
+    `)
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--plain', 'Send text without bracketed paste delimiters')
+    .action(async (text: string, options: { session?: string; plain?: boolean }) => {
+      const name = requireSession(options); if (!name) return
+      const session = getSession(name); if (!session) return
+      const result = await errore.tryAsync({ try: () => session.paste(text, { bracketed: !options.plain }), catch: (e) => new SessionCommandError({ operation: 'paste', session: name, reason: errorReason(e), cause: e }) })
+      if (result instanceof Error) { ctx.stderr = result.message; ctx.exitCode = 1; return }
+      ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('write-raw', dedent`
+      Advanced escape hatch: write exact bytes to the child PTY. Supply exactly
+      one of \`--hex\` or \`--base64\`; use high-level commands when possible.
+    `)
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--hex <bytes>', 'Hex-encoded PTY bytes')
+    .option('--base64 <bytes>', 'Base64-encoded PTY bytes')
+    .action((options: { session?: string; hex?: string; base64?: string }) => {
+      const name = requireSession(options); if (!name) return
+      const session = getSession(name); if (!session) return
+      if ((options.hex ? 1 : 0) + (options.base64 ? 1 : 0) !== 1) { ctx.stderr = 'Supply exactly one of --hex or --base64'; ctx.exitCode = 1; return }
+      const raw = options.hex ? Buffer.from(options.hex, 'hex').toString() : Buffer.from(options.base64!, 'base64').toString()
+      const result = errore.try(() => session.writeRaw(raw))
+      if (result instanceof Error) { ctx.stderr = result.message; ctx.exitCode = 1; return }
+      ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('clipboard <operation> [text]', 'Set or read the harness-owned virtual text clipboard.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--paste', 'After setting text, paste it into the child using bracketed paste')
+    .action(async (operation: string, text: string | undefined, options: { session?: string; paste?: boolean }) => {
+      const name = requireSession(options); if (!name) return
+      const session = getSession(name); if (!session) return
+      if (operation === 'get-text') { ctx.stdout = session.getClipboardText(); return }
+      if (operation !== 'set-text' || text === undefined) { ctx.stderr = 'Usage: clipboard get-text | clipboard set-text <text> [--paste]'; ctx.exitCode = 1; return }
+      session.setClipboardText(text)
+      if (options.paste) await session.pasteFromClipboard()
+      ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('mouse-move <x> <y>', 'Send an SGR mouse movement event at 0-based terminal coordinates.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--shift', 'Hold Shift')
+    .option('--alt', 'Hold Alt')
+    .option('--ctrl', 'Hold Ctrl')
+    .action(async (x: string, y: string, options: { session?: string; shift?: boolean; alt?: boolean; ctrl?: boolean }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      await session.mouseMove({ x: Number(x), y: Number(y) }, { shift: options.shift, alt: options.alt, ctrl: options.ctrl }); ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('hover <pattern>', 'Move the pointer over visible text matching a pattern.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--first', 'Use first matching visible text')
+    .action(async (pattern: string, options: { session?: string; first?: boolean }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const result = await errore.tryAsync({ try: () => session.hover(parsePattern(pattern), { first: options.first }), catch: (e) => new SessionCommandError({ operation: 'hover', session: name, reason: errorReason(e), cause: e }) })
+      if (result instanceof Error) { ctx.stderr = result.message; ctx.exitCode = 1; return }; ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('hover-at <x> <y>', 'Move the pointer to 0-based terminal coordinates.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .action(async (x: string, y: string, options: { session?: string }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      await session.hoverAt(Number(x), Number(y)); ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('mouse-down <x> <y>', 'Press a mouse button at 0-based terminal coordinates.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--button <name>', 'left, middle, or right')
+    .option('--shift', 'Hold Shift')
+    .option('--alt', 'Hold Alt')
+    .option('--ctrl', 'Hold Ctrl')
+    .action(async (x: string, y: string, options: { session?: string; button?: string; shift?: boolean; alt?: boolean; ctrl?: boolean }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const button = mouseButton(options.button); if (button instanceof Error) { ctx.stderr = button.message; ctx.exitCode = 1; return }
+      await session.mouseDown({ x: Number(x), y: Number(y) }, { button, shift: options.shift, alt: options.alt, ctrl: options.ctrl }); ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('mouse-up <x> <y>', 'Release a mouse button at 0-based terminal coordinates.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--button <name>', 'left, middle, or right')
+    .option('--shift', 'Hold Shift')
+    .option('--alt', 'Hold Alt')
+    .option('--ctrl', 'Hold Ctrl')
+    .action(async (x: string, y: string, options: { session?: string; button?: string; shift?: boolean; alt?: boolean; ctrl?: boolean }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const button = mouseButton(options.button); if (button instanceof Error) { ctx.stderr = button.message; ctx.exitCode = 1; return }
+      await session.mouseUp({ x: Number(x), y: Number(y) }, { button, shift: options.shift, alt: options.alt, ctrl: options.ctrl }); ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('drag <x1> <y1> <x2> <y2>', 'Drag the mouse using deterministic SGR press/motion/release input.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--steps <n>', z.number().default(8).describe('Number of intermediate drag moves'))
+    .option('--duration <ms>', z.number().default(0).describe('Total drag duration'))
+    .option('--button <name>', 'left, middle, or right')
+    .option('--shift', 'Hold Shift')
+    .option('--alt', 'Hold Alt')
+    .option('--ctrl', 'Hold Ctrl')
+    .action(async (x1: string, y1: string, x2: string, y2: string, options: { session?: string; steps: number; duration: number; button?: string; shift?: boolean; alt?: boolean; ctrl?: boolean }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const button = mouseButton(options.button); if (button instanceof Error) { ctx.stderr = button.message; ctx.exitCode = 1; return }
+      await session.drag({ from: { x: Number(x1), y: Number(y1) }, to: { x: Number(x2), y: Number(y2) }, steps: options.steps, durationMs: options.duration, button, modifiers: { shift: options.shift, alt: options.alt, ctrl: options.ctrl } }); ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('find <pattern>', 'Find visible or historical text and return terminal coordinates as JSON.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--viewport', 'Search only visible terminal rows (default)')
+    .option('--scrollback', 'Search only terminal history rows')
+    .option('--all-lines', 'Search history and visible viewport')
+    .option('--x <n>', 'Restrict results to rectangle starting column')
+    .option('--y <n>', 'Restrict results to rectangle starting row')
+    .option('--width <n>', 'Restrict results rectangle width')
+    .option('--height <n>', 'Restrict results rectangle height')
+    .action((pattern: string, options: { session?: string; viewport?: boolean; scrollback?: boolean; allLines?: boolean; x?: string; y?: string; width?: string; height?: string }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const requested = requestedScope({ ...options, viewport: options.viewport ?? (!options.scrollback && !options.allLines) })
+      if (requested instanceof Error) { ctx.stderr = requested.message; ctx.exitCode = 1; return }
+      const rect = options.x !== undefined && options.y !== undefined && options.width !== undefined && options.height !== undefined ? { x: Number(options.x), y: Number(options.y), width: Number(options.width), height: Number(options.height) } : undefined
+      ctx.stdout = JSON.stringify(session.findText(parsePattern(pattern), { scope: requested, rect }), null, 2)
+    })
+
+  cli
+    .command('text-rect <x> <y> <width> <height>', 'Extract text within a rectangular region of the terminal.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--viewport', 'Extract from visible rows (default)')
+    .option('--scrollback', 'Extract from terminal history rows')
+    .option('--all-lines', 'Extract from combined retained rows')
+    .action((x: string, y: string, width: string, height: string, options: { session?: string; viewport?: boolean; scrollback?: boolean; allLines?: boolean }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const requested = requestedScope({ ...options, viewport: options.viewport ?? (!options.scrollback && !options.allLines) })
+      if (requested instanceof Error) { ctx.stderr = requested.message; ctx.exitCode = 1; return }
+      ctx.stdout = session.textInRect({ x: Number(x), y: Number(y), width: Number(width), height: Number(height) }, { scope: requested, trimEnd: true })
+    })
+
+  cli
     .command('click <pattern>', dedent`
       Click on text matching a pattern in the terminal.
 
@@ -876,7 +1087,17 @@ function createCliWithActions(
       polling the terminal contents.
     `)
     .option('-s, --session <name>', 'Session name (required)')
+    .option('--button <name>', 'left, middle, or right')
+    .option('--shift', 'Hold Shift during click')
+    .option('--alt', 'Hold Alt during click')
+    .option('--ctrl', 'Hold Ctrl during click')
     .option('--first', 'Click first match if multiple found')
+    .option('--last', 'Click last visible match')
+    .option('--index <n>', 'Click a particular zero-based visible match')
+    .option('--x <n>', 'Restrict matching to rectangle starting column')
+    .option('--y <n>', 'Restrict matching to rectangle starting row')
+    .option('--width <n>', 'Restrict matching rectangle width')
+    .option('--height <n>', 'Restrict matching rectangle height')
     .option('--timeout <ms>', z.number().default(5000).describe('Timeout in milliseconds'))
     .example('tuistory -s app click "Submit"')
     .example('tuistory -s app click "/Button \\d+/" --first')
@@ -887,6 +1108,16 @@ function createCliWithActions(
     .action(async (pattern: string, options: {
       session?: string
       first?: boolean
+      last?: boolean
+      index?: string
+      button?: string
+      shift?: boolean
+      alt?: boolean
+      ctrl?: boolean
+      x?: string
+      y?: string
+      width?: string
+      height?: string
       timeout: number
     }) => {
       const sessionName = requireSession(options)
@@ -899,9 +1130,15 @@ function createCliWithActions(
         return
       }
 
+      const button = mouseButton(options.button)
+      if (button instanceof Error) { ctx.stderr = button.message; ctx.exitCode = 1; return }
+
       const parsedPattern = parsePattern(pattern)
       const result = await errore.tryAsync({
-        try: () => session.click(parsedPattern, { first: options.first, timeout: options.timeout }),
+        try: () => {
+          const rect = options.x !== undefined && options.y !== undefined && options.width !== undefined && options.height !== undefined ? { x: Number(options.x), y: Number(options.y), width: Number(options.width), height: Number(options.height) } : undefined
+          return session.click(parsedPattern, { first: options.first, last: options.last, index: options.index === undefined ? undefined : Number(options.index), timeout: options.timeout, rect, button, shift: options.shift, alt: options.alt, ctrl: options.ctrl })
+        },
         catch: (e) => new SessionCommandError({ operation: 'click', session: sessionName, reason: errorReason(e), cause: e }),
       })
       if (result instanceof Error) {
@@ -924,12 +1161,17 @@ function createCliWithActions(
       like borders, scrollbars, or status bars.
     `)
     .option('-s, --session <name>', 'Session name (required)')
+    .option('--button <name>', 'left, middle, or right')
+    .option('--shift', 'Hold Shift during click')
+    .option('--alt', 'Hold Alt during click')
+    .option('--ctrl', 'Hold Ctrl during click')
+    .option('--count <n>', z.number().default(1).describe('Click count'))
     .example('tuistory -s app click-at 10 5')
     .example(dedent`
       # Click at coordinates and snapshot:
       tuistory -s app click-at 0 0 && tuistory -s app snapshot --trim
     `)
-    .action(async (x: string, y: string, options: { session?: string }) => {
+    .action(async (x: string, y: string, options: { session?: string; button?: string; shift?: boolean; alt?: boolean; ctrl?: boolean; count: number }) => {
       const sessionName = requireSession(options)
       if (!sessionName) {
         return
@@ -940,8 +1182,11 @@ function createCliWithActions(
         return
       }
 
+      const button = mouseButton(options.button)
+      if (button instanceof Error) { ctx.stderr = button.message; ctx.exitCode = 1; return }
+
       const result = await errore.tryAsync({
-        try: () => session.clickAt(Number(x), Number(y)),
+        try: () => session.clickAt(Number(x), Number(y), { button, shift: options.shift, alt: options.alt, ctrl: options.ctrl, clickCount: options.count }),
         catch: (e) => new SessionCommandError({ operation: 'click-at', session: sessionName, reason: errorReason(e), cause: e }),
       })
       if (result instanceof Error) {
@@ -970,6 +1215,10 @@ function createCliWithActions(
     `)
     .option('-s, --session <name>', 'Session name (required)')
     .option('--timeout <ms>', z.number().default(5000).describe('Timeout in milliseconds'))
+    .option('--viewport', 'Wait within visible terminal rows')
+    .option('--scrollback', 'Wait within terminal-native history rows')
+    .option('--all-lines', 'Wait within retained history and viewport (default)')
+    .option('--disappear', 'Wait until the pattern is absent')
     .example('tuistory -s claude wait "Ready"')
     .example('tuistory -s claude wait "/[0-9]+/" --timeout 30000')
     .example(dedent`
@@ -984,6 +1233,10 @@ function createCliWithActions(
     .action(async (pattern: string, options: {
       session?: string
       timeout: number
+      viewport?: boolean
+      scrollback?: boolean
+      allLines?: boolean
+      disappear?: boolean
     }) => {
       const sessionName = requireSession(options)
       if (!sessionName) {
@@ -995,9 +1248,12 @@ function createCliWithActions(
         return
       }
 
+      const scope = requestedScope(options)
+      if (scope instanceof Error) { ctx.stderr = scope.message; ctx.exitCode = 1; return }
+
       const parsedPattern = parsePattern(pattern)
       const result = await errore.tryAsync({
-        try: () => session.waitForText(parsedPattern, { timeout: options.timeout }),
+        try: () => session.waitForText(parsedPattern, { timeout: options.timeout, scope, disappear: options.disappear }),
         catch: (e) => new SessionCommandError({ operation: 'wait', session: sessionName, reason: errorReason(e), cause: e }),
       })
       if (result instanceof Error) {
@@ -1005,6 +1261,7 @@ function createCliWithActions(
         ctx.exitCode = 1
         return
       }
+      if (options.disappear || scope !== 'all') { ctx.stdout = result.trimEnd(); return }
       const lines = session.readAll().split('\n')
       const matchIndex = lines.findIndex((line) => testPattern(parsedPattern, line))
       if (matchIndex === -1) {
@@ -1054,6 +1311,23 @@ function createCliWithActions(
         return
       }
       ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('wait-stable', 'Wait until a viewport/snapshot remains unchanged for a chosen duration.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--timeout <ms>', z.number().default(5000).describe('Overall timeout'))
+    .option('--stable-ms <ms>', z.number().default(150).describe('Required unchanged duration'))
+    .option('--viewport', 'Observe visible rows (default)')
+    .option('--scrollback', 'Observe history rows')
+    .option('--all-lines', 'Observe complete retained buffer')
+    .action(async (options: { session?: string; timeout: number; stableMs: number; viewport?: boolean; scrollback?: boolean; allLines?: boolean }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const scope = requestedScope({ ...options, viewport: options.viewport ?? (!options.scrollback && !options.allLines) })
+      if (scope instanceof Error) { ctx.stderr = scope.message; ctx.exitCode = 1; return }
+      const text = await errore.tryAsync({ try: () => session.waitForStableFrame({ timeout: options.timeout, stableMs: options.stableMs, scope }), catch: (e) => e })
+      if (text instanceof Error) { ctx.stderr = text.message; ctx.exitCode = 1; return }
+      ctx.stdout = text
     })
 
   cli
@@ -1147,6 +1421,122 @@ function createCliWithActions(
         return
       }
       ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('terminal-state', 'Inspect generic emulated terminal/session protocol state as JSON.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .action((options: { session?: string }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      ctx.stdout = JSON.stringify(session.terminalState(), null, 2)
+    })
+
+  cli
+    .command('wait-state <field> <value>', 'Wait for a terminal-state field to equal a value, or use >=N for numeric fields.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--timeout <ms>', z.number().default(5000).describe('Timeout'))
+    .action(async (field: string, expected: string, options: { session?: string; timeout: number }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const read = (state: unknown): unknown => field.split('.').reduce<unknown>((value, part) => typeof value === 'object' && value !== null ? (value as Record<string, unknown>)[part] : undefined, state)
+      const match = (actual: unknown): boolean => expected.startsWith('>=') ? Number(actual) >= Number(expected.slice(2)) : String(actual) === expected
+      const result = await errore.tryAsync({ try: () => session.waitForTerminalState((state) => match(read(state)), { timeout: options.timeout }), catch: (e) => e })
+      if (result instanceof Error) { ctx.stderr = result.message; ctx.exitCode = 1; return }
+      ctx.stdout = JSON.stringify(result, null, 2)
+    })
+
+  cli
+    .command('assert-absent <pattern>', 'Fail if a pattern is currently present in a selected terminal scope.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--viewport', 'Inspect visible rows (default)')
+    .option('--scrollback', 'Inspect historical rows')
+    .option('--all-lines', 'Inspect all retained rows')
+    .action(async (pattern: string, options: { session?: string; viewport?: boolean; scrollback?: boolean; allLines?: boolean }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const scope = requestedScope({ ...options, viewport: options.viewport ?? (!options.scrollback && !options.allLines) })
+      if (scope instanceof Error) { ctx.stderr = scope.message; ctx.exitCode = 1; return }
+      const matches = session.findText(parsePattern(pattern), { scope })
+      if (matches.length > 0) { ctx.stderr = `Pattern is present (${matches.length} match(es))`; ctx.exitCode = 1; return }
+      ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('focus <direction>', 'Send terminal focus reporting input: in or out.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .action(async (direction: string, options: { session?: string }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      if (direction === 'in') await session.focusIn(); else if (direction === 'out') await session.focusOut(); else { ctx.stderr = 'Direction must be in or out'; ctx.exitCode = 1; return }
+      ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('signal <name>', 'Send SIGINT, SIGTERM, SIGTSTP, SIGCONT or SIGKILL to the child process.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .action((signal: string, options: { session?: string }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      if (!['SIGINT', 'SIGTERM', 'SIGTSTP', 'SIGCONT', 'SIGKILL'].includes(signal)) { ctx.stderr = 'Unsupported signal'; ctx.exitCode = 1; return }
+      session.sendSignal(signal as 'SIGINT' | 'SIGTERM' | 'SIGTSTP' | 'SIGCONT' | 'SIGKILL'); ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('terminate', 'Terminate a child using SIGTERM or SIGKILL while retaining its final session evidence.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--signal <name>', 'SIGTERM or SIGKILL')
+    .action((options: { session?: string; signal?: string }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const signal = options.signal ?? 'SIGTERM'
+      if (signal !== 'SIGTERM' && signal !== 'SIGKILL') { ctx.stderr = 'terminate supports SIGTERM or SIGKILL'; ctx.exitCode = 1; return }
+      session.sendSignal(signal); ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('wait-exit', 'Wait until a child process exits and report its exit status.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('--timeout <ms>', z.number().default(5000).describe('Timeout'))
+    .action(async (options: { session?: string; timeout: number }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      if (!await session.waitForExit(options.timeout)) { ctx.stderr = `Process did not exit after ${options.timeout}ms`; ctx.exitCode = 1; return }
+      ctx.stdout = JSON.stringify(session.exitInfo)
+    })
+
+  cli
+    .command('trace-start', 'Start recording PTY input/output/state evidence for this session.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .action((options: { session?: string }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      session.startTrace(); ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('trace-stop', 'Stop recording events while retaining trace evidence for export.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .action((options: { session?: string }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      session.stopTrace(); ctx.stdout = 'OK'
+    })
+
+  cli
+    .command('trace-export', 'Export recorded interaction evidence as JSON.')
+    .option('-s, --session <name>', 'Session name (required)')
+    .option('-o, --output <path>', 'Write JSON to a file instead of stdout')
+    .option('--redact-input', 'Replace recorded input data with a redaction marker')
+    .option('--redact-output', 'Replace recorded PTY output with a redaction marker')
+    .action((options: { session?: string; output?: string; redactInput?: boolean; redactOutput?: boolean }) => {
+      const name = requireSession(options); if (!name) return; const session = getSession(name); if (!session) return
+      const json = JSON.stringify(session.exportTrace({ redactInput: options.redactInput, redactOutput: options.redactOutput }), null, 2)
+      if (options.output) { fs.writeFileSync(options.output, json); ctx.stdout = options.output } else ctx.stdout = json
+    })
+
+  cli
+    .command('trace-replay <path>', 'Replay recorded PTY output/resize events into the terminal emulator and return reconstructed terminal data.')
+    .action((tracePath: string) => {
+      const trace = JSON.parse(fs.readFileSync(tracePath, 'utf8'))
+      ctx.stdout = JSON.stringify(replayTrace(trace), null, 2)
+    })
+
+  cli
+    .command('diff <before> <after>', 'Return changed rows between two saved text snapshot files as JSON.')
+    .action((before: string, after: string) => {
+      ctx.stdout = JSON.stringify(diffText(fs.readFileSync(before, 'utf8'), fs.readFileSync(after, 'utf8')), null, 2)
     })
 
   cli
@@ -1267,6 +1657,7 @@ function createCliWithActions(
       const cols = session.currentCols
       const rows = session.currentRows
       const env = session.currentEnv
+      const terminalProfile = session.currentTerminalProfile
 
       // Graceful shutdown: SIGINT first, then SIGTERM if needed
       if (!session.isDead) {
@@ -1300,6 +1691,7 @@ function createCliWithActions(
         cwd,
         env: { ...env, TUISTORY_SESSION: sessionName },
         label: command,
+        terminalProfile,
       }))
       if (newSession instanceof Error) {
         ctx.stderr = new SessionCommandError({ operation: 'restart', session: sessionName, reason: errorReason(newSession), cause: newSession }).message
@@ -1356,6 +1748,7 @@ function createCliWithActions(
           cwd: session.currentCwd,
           cols: session.currentCols,
           rows: session.currentRows,
+          terminalProfile: session.currentTerminalProfile,
           dead: session.isDead,
           startedAt: session.startedAt,
         })), null, 2)
@@ -1413,8 +1806,9 @@ function createCliWithActions(
       Attach to a running session with an interactive TUI.
 
       Opens a fullscreen terminal view (React + OpenTUI) that renders
-      the session's PTY output in real-time and forwards all keyboard
-      input. When you detach, the session keeps running in the daemon.
+      the session's PTY output in real-time and forwards keyboard and mouse
+      input. When you detach, the session keeps running in the daemon. It
+      preserves the target dimensions unless \`--resize-target\` is passed.
 
       If no session is specified, shows an interactive picker when
       multiple sessions exist, or auto-selects when there's only one.
@@ -1423,6 +1817,7 @@ function createCliWithActions(
       re-spawns itself under Bun automatically.
     `)
     .option('-s, --session <name>', 'Session name (auto-selects if only one)')
+    .option('--resize-target', 'Resize the child PTY to follow this attach viewer')
     .example('tuistory attach -s claude')
     .example('tuistory attach')
     .action(() => {
@@ -2039,7 +2434,7 @@ async function getRelaySessions(): Promise<SessionInfo[] | Error> {
 // Run the attach command client-side. This is handled separately from
 // the normal relay forwarding because it needs direct stdin/stdout for
 // the interactive TUI.
-async function runAttachCommand(options: { session?: string }) {
+async function runAttachCommand(options: { session?: string; resizeTarget?: boolean }) {
   // TODO: Remove bun re-spawn when opentui supports Node.js natively.
   // OpenTUI's Zig renderer currently requires Bun's FFI — running under
   // Node.js will fail at createCliRenderer(). Detect runtime and re-spawn.
@@ -2053,6 +2448,7 @@ async function runAttachCommand(options: { session?: string }) {
     const { spawnSync } = await import('node:child_process')
     const args = [__filename, 'attach']
     if (options.session) args.push('-s', options.session)
+    if (options.resizeTarget) args.push('--resize-target')
     const result = spawnSync('bun', args, {
       stdio: 'inherit',
       env: process.env,
@@ -2119,7 +2515,7 @@ async function runAttachCommand(options: { session?: string }) {
 
   // Dynamically import and run the attach TUI
   const { runAttachTui } = await import('./attach-tui.js')
-  await runAttachTui({ sessionName, relayPort: RELAY_PORT })
+  await runAttachTui({ sessionName, relayPort: RELAY_PORT, resizeTarget: options.resizeTarget })
 }
 
 async function runDaemonStopCommand() {
@@ -2252,7 +2648,7 @@ async function runCliClient() {
   // can reuse the command definition instead of manually scanning process.argv.
   if (inspectCli.matchedCommandName === 'attach') {
     await ensureRelayRunning()
-    await runAttachCommand({ session: inspectCli.options.session })
+    await runAttachCommand({ session: inspectCli.options.session, resizeTarget: inspectCli.options.resizeTarget })
     return
   }
 

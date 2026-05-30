@@ -26,11 +26,12 @@
   "files": ["dist"],
   "scripts": {
     "build": "tsc && chmod +x dist/cli.js",
-    "test": "pnpm test:node && pnpm test:bun",
+    "test": "bun run test:node && bun run test:bun",
     "test:bun": "bun test",
     "cli": "bun src/cli.ts",
     "test:node": "vitest --run",
     "typecheck": "tsc",
+    "test:e2e:opentui": "bun scripts/e2e-opentui.ts",
     "prepublishOnly": "npm run build"
   },
   "keywords": ["tui", "terminal", "testing", "playwright", "e2e"],
@@ -47,7 +48,7 @@
     "@opentui/core": "0.1.88",
     "@opentui/react": "0.1.88",
     "errore": "^0.11.0",
-    "ghostty-opentui": "workspace:^",
+    "ghostty-opentui": "^1.5.0",
     "goke": "^6.12.1",
     "hono": "^4.11.7",
     "kill-port-process": "^4.0.2",

@@ -9,6 +9,7 @@ import os from 'node:os'
 
 const CLI_PATH = new URL('./cli.ts', import.meta.url).pathname
 const TEST_PID_FILE = `/tmp/tuistory/relay-${process.env.TUISTORY_PORT}.pid`
+const FIXTURE_PATH = path.resolve(path.dirname(CLI_PATH), '../fixtures/terminal-fixture.ts')
 
 // Helper to run CLI command
 async function runCli(args: string[], options: { cwd?: string; env?: Record<string, string> } = {}): Promise<{ stdout: string; stderr: string; exitCode: number }> {
@@ -121,6 +122,11 @@ describe('CLI help and version', () => {
     expect(stdout).toContain('close')
     expect(stdout).toContain('sessions')
     expect(stdout).toContain('daemon-stop')
+    expect(stdout).toContain('mouse-move')
+    expect(stdout).toContain('drag')
+    expect(stdout).toContain('terminal-state')
+    expect(stdout).toContain('trace-export')
+    expect(stdout).toContain('write-raw')
   })
 
   test('launch --help shows launch options', async () => {
@@ -231,7 +237,8 @@ describe('CLI basic workflow', () => {
     const match = launch.stdout.match(/^Session "(.+)" started$/)
     expect(match).toBeTruthy()
     const sessionName = match![1]
-    expect(sessionName).toMatch(/^tuistory-[a-f0-9]{4}-printf-hello$/)
+    const cwdBaseName = path.basename(process.cwd()).replace(/[^a-z0-9]+/gi, '-').toLowerCase()
+    expect(sessionName).toMatch(new RegExp(`^${cwdBaseName}-[a-f0-9]{4}-printf-hello$`))
 
     const sessions = await runCli(['sessions'])
     expect(sessions.exitCode).toBe(0)
@@ -571,6 +578,122 @@ describe('CLI env options', () => {
     // Clean up
     await runCli(['close', '-s', 'env-test'])
   }, 10000)
+})
+
+describe('extended terminal-driver commands', () => {
+  test('fixture supports scope/state/mouse/paste/focus/raw and targeting APIs', async () => {
+    const s = session('driver-fixture')
+    const launch = await runCli(['launch', `bun ${FIXTURE_PATH}`, ...s, '--cols', '70', '--rows', '10', '--terminal-profile', 'ghostty'])
+    expect(launch.exitCode).toBe(0)
+    await runCli(['wait', 'TUISTORY TERMINAL FIXTURE', ...s, '--viewport', '--timeout', '5000'])
+
+    const state = JSON.parse((await runCli(['terminal-state', ...s])).stdout)
+    expect(state.terminalProfile).toBe('ghostty')
+    expect(state.activeScreen).toBe('alternate')
+    expect(state.bracketedPaste).toBe(true)
+
+    expect((await runCli(['find', 'CLICK ME', ...s])).stdout).toContain('screenY')
+    expect((await runCli(['text-rect', '0', '0', '30', '2', ...s])).stdout).toContain('TUISTORY TERMINAL FIXTURE')
+
+    await runCli(['hover', 'CLICK ME', ...s])
+    expect((await runCli(['snapshot', ...s, '--viewport', '--trim'])).stdout).toContain('mouse:move')
+    await runCli(['drag', '2', '2', '30', '8', ...s, '--steps', '3'])
+    expect((await runCli(['snapshot', ...s, '--viewport', '--trim'])).stdout).toContain('mouse:up@30,8')
+    await runCli(['scroll', 'down', '1', ...s, '--x', '10', '--y', '8'])
+    expect((await runCli(['snapshot', ...s, '--viewport', '--trim'])).stdout).toContain('wheel-down@10,8')
+
+    await runCli(['focus', 'out', ...s])
+    expect((await runCli(['snapshot', ...s, '--viewport', '--trim'])).stdout).toContain('focus=out')
+    await runCli(['paste', 'line1\nline2', ...s])
+    expect((await runCli(['snapshot', ...s, '--viewport', '--trim'])).stdout).toContain('line1\\nline2')
+    const rawFocusIn = Buffer.from('\x1b[I').toString('base64')
+    await runCli(['write-raw', ...s, '--base64', rawFocusIn])
+    expect((await runCli(['snapshot', ...s, '--viewport', '--trim'])).stdout).toContain('focus=in')
+
+    await runCli(['close', ...s])
+  }, 30000)
+
+  test('viewport and scrollback snapshots and PNGs are distinct', async () => {
+    const s = session('scopes-fixture')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tuistory-scopes-'))
+    try {
+      await runCli(['launch', `bun ${FIXTURE_PATH}`, ...s, '--cols', '70', '--rows', '10'])
+      await runCli(['press', 'p', ...s])
+      await runCli(['press', 'l', ...s])
+      const viewportResult = await runCli(['snapshot', ...s, '--viewport', '--trim', '--json'])
+      const viewport = JSON.parse(viewportResult.stdout)
+      const scrollback = (await runCli(['snapshot', ...s, '--scrollback', '--trim'])).stdout
+      expect(viewport.scope).toBe('viewport')
+      expect(viewport.viewportLineCount).toBeLessThanOrEqual(10)
+      expect(viewport.scrollbackLineCount).toBeGreaterThan(0)
+      expect(viewport.text).not.toContain('history-00')
+      expect(scrollback).toContain('history-00')
+
+      const viewportPng = path.join(dir, 'viewport.png')
+      const scrollbackPng = path.join(dir, 'scrollback.png')
+      const allPng = path.join(dir, 'all.png')
+      expect((await runCli(['screenshot', ...s, '--viewport', '-o', viewportPng])).exitCode).toBe(0)
+      expect((await runCli(['screenshot', ...s, '--scrollback', '-o', scrollbackPng])).exitCode).toBe(0)
+      expect((await runCli(['screenshot', ...s, '--all-lines', '-o', allPng])).exitCode).toBe(0)
+      const viewportHeight = fs.readFileSync(viewportPng).readUInt32BE(20)
+      expect(fs.readFileSync(scrollbackPng).readUInt32BE(20)).toBeGreaterThan(0)
+      const allHeight = fs.readFileSync(allPng).readUInt32BE(20)
+      expect(allHeight).toBeGreaterThan(viewportHeight)
+    } finally {
+      await runCli(['close', ...s])
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 30000)
+
+  test('trace export/replay and scoped waits produce evidence', async () => {
+    const s = session('trace-fixture')
+    const tracePath = path.join(os.tmpdir(), `tuistory-trace-${Date.now()}.json`)
+    const beforePath = path.join(os.tmpdir(), `tuistory-before-${Date.now()}.txt`)
+    const afterPath = path.join(os.tmpdir(), `tuistory-after-${Date.now()}.txt`)
+    try {
+      await runCli(['launch', `bun ${FIXTURE_PATH}`, ...s, '--cols', '70', '--rows', '10'])
+      await runCli(['trace-start', ...s])
+      fs.writeFileSync(beforePath, (await runCli(['snapshot', ...s, '--viewport', '--trim'])).stdout)
+      await runCli(['press', 'p', ...s])
+      await runCli(['type', 'uvwxyz', ...s])
+      await runCli(['resize', '72', '12', ...s])
+      const stable = await runCli(['wait-stable', ...s, '--viewport', '--timeout', '3000'])
+      expect(stable.stdout).toContain('uvwxyz')
+      expect((await runCli(['trace-export', ...s, '-o', tracePath])).exitCode).toBe(0)
+      const trace = JSON.parse(fs.readFileSync(tracePath, 'utf8'))
+      expect(trace.events.some((event: { type: string }) => event.type === 'pty-output')).toBe(true)
+      expect(trace.events.some((event: { type: string }) => event.type === 'resize')).toBe(true)
+      expect(trace.events.some((event: { type: string }) => event.type === 'terminal-transition')).toBe(true)
+      const replayed = JSON.parse((await runCli(['trace-replay', tracePath])).stdout)
+      expect(replayed.cols).toBe(72)
+      fs.writeFileSync(afterPath, stable.stdout)
+      expect(JSON.parse((await runCli(['diff', beforePath, afterPath])).stdout).length).toBeGreaterThan(0)
+      expect((await runCli(['wait', 'not-on-screen', ...s, '--viewport', '--disappear', '--timeout', '1000'])).exitCode).toBe(0)
+    } finally {
+      await runCli(['close', ...s])
+      try { fs.unlinkSync(tracePath) } catch {}
+      try { fs.unlinkSync(beforePath) } catch {}
+      try { fs.unlinkSync(afterPath) } catch {}
+    }
+  }, 30000)
+
+  test('terminal-state waits and signal termination observe lifecycle cleanup', async () => {
+    const s = session('lifecycle-fixture')
+    try {
+      await runCli(['launch', `bun ${FIXTURE_PATH}`, ...s, '--cols', '70', '--rows', '10'])
+      expect((await runCli(['wait-state', 'activeScreen', 'alternate', ...s, '--timeout', '2000'])).exitCode).toBe(0)
+      expect((await runCli(['assert-absent', 'definitely missing', ...s, '--viewport'])).exitCode).toBe(0)
+      await runCli(['signal', 'SIGINT', ...s])
+      expect((await runCli(['wait-exit', ...s, '--timeout', '2000'])).exitCode).toBe(0)
+      const state = JSON.parse((await runCli(['terminal-state', ...s])).stdout)
+      expect(state.activeScreen).toBe('primary')
+      expect(state.bracketedPaste).toBe(false)
+      expect(state.dead).toBe(true)
+      expect(state.exitInfo).not.toBeNull()
+    } finally {
+      await runCli(['close', ...s])
+    }
+  }, 15000)
 })
 
 describe('CLI read command', () => {

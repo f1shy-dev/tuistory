@@ -138,6 +138,8 @@ tuistory -s myapp-dev -- sigillo run -- pnpm dev
 - Close sessions in test teardown to avoid leaked processes
 - Use `--cols` and `--rows` to control terminal size, they affect TUI layout
 - Use `--pixel-ratio 2` for sharp screenshot images
+- In this local driver fork, prefer `snapshot --viewport` for what a user currently sees and use `snapshot --scrollback` only when verifying native terminal history/follow mode.
+- Use first-class `hover`, `drag`, `paste`, `terminal-state`, and `trace-export` commands for rich TUI testing rather than manually constructing terminal bytes.
 
 ## Feedback loop
 
@@ -181,6 +183,27 @@ tuistory -s app press enter
 
 # observe again
 tuistory -s app snapshot --trim
+```
+
+### Local fork: full terminal interaction and follow-mode inspection
+
+```bash
+# Visible app surface versus terminal-native history
+tuistory -s app snapshot --viewport --trim
+tuistory -s app snapshot --scrollback --trim
+
+# Mouse/selection interactions
+tuistory -s app hover "thread title"
+tuistory -s app drag 12 8 50 14 --steps 8
+
+# Composer and terminal lifecycle behavior
+tuistory -s app paste $'multi\nline'
+tuistory -s app terminal-state --json
+
+# Retain evidence for diagnosing a failure
+tuistory -s app trace-start
+tuistory -s app resize 80 24
+tuistory -s app trace-export -o trace.json
 ```
 
 ### Test loop with JS/TS API
